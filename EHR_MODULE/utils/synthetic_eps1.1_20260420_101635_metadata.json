@@ -1,0 +1,20 @@
+{
+  "num_patients": 100,
+  "columns": [
+    "patient_id",
+    "age",
+    "gender",
+    "diagnosis",
+    "blood_pressure",
+    "glucose",
+    "cholesterol",
+    "bmi",
+    "heart_rate",
+    "exercise_hours",
+    "stress_level",
+    "sleep_hours"
+  ],
+  "epsilon": 1.1,
+  "synthetic": true,
+  "generated_with": "APPFLSyntheticGenerator"
+}

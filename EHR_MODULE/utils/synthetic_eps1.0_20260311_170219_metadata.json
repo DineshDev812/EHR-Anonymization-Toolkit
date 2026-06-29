@@ -1,0 +1,13 @@
+{
+  "num_patients": 100,
+  "columns": [
+    "patient_id",
+    "age",
+    "gender",
+    "diagnosis",
+    "glucose"
+  ],
+  "epsilon": 1.0,
+  "synthetic": true,
+  "generated_with": "APPFLSyntheticGenerator"
+}

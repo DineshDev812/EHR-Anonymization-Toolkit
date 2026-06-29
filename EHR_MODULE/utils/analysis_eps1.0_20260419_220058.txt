@@ -1,0 +1,4 @@
+ANALYSIS RESULTS
+Epsilon (privacy budget): 1.0
+Encrypted columns: ['age', 'glucose']
+Number of patients: 100

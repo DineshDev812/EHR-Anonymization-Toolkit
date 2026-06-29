@@ -1,0 +1,10 @@
+============================================================
+🔍 PHI DETECTION REPORT
+============================================================
+File: temp_upload_20260416_203159.csv
+PHI Detected: YES
+
+Columns with PHI: diagnosis
+
+Sample findings:
+  • diagnosis: Heart Disease

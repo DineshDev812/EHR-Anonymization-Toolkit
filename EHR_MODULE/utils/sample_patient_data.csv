@@ -1,0 +1,6 @@
+patient_id,age,gender,diagnosis,glucose
+P001,45,M,Diabetes,100
+P002,32,F,Hypertension,110
+P003,58,M,Arthritis,115
+P004,29,F,Healthy,120
+P005,67,M,Diabetes,125
