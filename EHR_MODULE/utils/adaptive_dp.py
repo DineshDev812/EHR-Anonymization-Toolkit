@@ -1,334 +1,137 @@
-# utils/adaptive_privacy.py - NEW FILE!
-# Add this to your toolkit
+"""Laplace mechanism for bounded numeric means, with sequential composition."""
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from typing import Dict, List, Any
+import sqlite3
+from pathlib import Path
+
+
+class PrivacyBudget:
+    def __init__(self, total_epsilon: float):
+        if not np.isfinite(total_epsilon) or total_epsilon <= 0:
+            raise ValueError("Total epsilon must be finite and greater than zero.")
+        self.total = float(total_epsilon)
+        self.spent = 0.0
+
+    def consume(self, epsilon: float):
+        if not np.isfinite(epsilon) or epsilon <= 0:
+            raise ValueError("Query epsilon must be finite and greater than zero.")
+        if self.spent + epsilon > self.total + 1e-12:
+            raise ValueError("Privacy budget exceeded.")
+        self.spent += float(epsilon)
+
+
+class PersistentPrivacyBudget:
+    """Atomic local epsilon ledger persisted across browser/server restarts.
+
+    Stores only one configured epsilon total and cumulative spend; no dataset
+    names, contents, or query values are persisted.
+    """
+    def __init__(self, path: str | Path | None = None):
+        self.path = Path(path) if path else Path(__file__).resolve().parent / ".private" / "dp_budget.sqlite3"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=10)
+        try:
+            connection.execute("CREATE TABLE IF NOT EXISTS budget (id INTEGER PRIMARY KEY CHECK(id=1), total REAL NOT NULL, spent REAL NOT NULL)")
+            connection.commit()
+        finally:
+            connection.close()
+
+    def configure(self, total_epsilon: float) -> dict:
+        if not np.isfinite(total_epsilon) or total_epsilon <= 0:
+            raise ValueError("Total epsilon must be finite and greater than zero.")
+        connection = sqlite3.connect(self.path, timeout=10)
+        try:
+            connection.execute("INSERT OR IGNORE INTO budget(id,total,spent) VALUES(1,?,0)", (float(total_epsilon),))
+            # A later pipeline run may keep or lower the limit, never increase it.
+            connection.execute("UPDATE budget SET total=MIN(total,?) WHERE id=1", (float(total_epsilon),))
+            connection.commit()
+        finally:
+            connection.close()
+        return self.snapshot()
+
+    def snapshot(self) -> dict | None:
+        connection = sqlite3.connect(self.path, timeout=10)
+        try:
+            row = connection.execute("SELECT total,spent FROM budget WHERE id=1").fetchone()
+        finally:
+            connection.close()
+        return None if row is None else {"total": float(row[0]), "spent": float(row[1]),
+                                         "remaining": max(0.0, float(row[0]) - float(row[1]))}
+
+    def consume(self, epsilon: float) -> dict:
+        if not np.isfinite(epsilon) or epsilon <= 0:
+            raise ValueError("Query epsilon must be finite and greater than zero.")
+        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT total,spent FROM budget WHERE id=1").fetchone()
+            if row is None:
+                connection.rollback()
+                raise ValueError("Configure the session privacy budget before releasing a query.")
+            total, spent = map(float, row)
+            if spent + float(epsilon) > total + 1e-12:
+                connection.rollback()
+                raise ValueError("Privacy budget exceeded.")
+            connection.execute("UPDATE budget SET spent=? WHERE id=1", (spent + float(epsilon),))
+            connection.commit()
+        except Exception:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+        finally:
+            connection.close()
+        return self.snapshot()
+
+
+def private_mean(values, lower: float, upper: float, epsilon: float, rng=None) -> dict:
+    """Release a Laplace-DP mean after clipping to caller-provided public bounds.
+
+    Requires an independent contribution per row. The bounds must be chosen
+    independently of this dataset for the stated sensitivity to hold.
+    """
+    if not np.isfinite(lower) or not np.isfinite(upper) or lower >= upper:
+        raise ValueError("Bounds must be finite and lower must be less than upper.")
+    if not np.isfinite(epsilon) or epsilon <= 0:
+        raise ValueError("Epsilon must be finite and greater than zero.")
+    series = pd.to_numeric(pd.Series(values), errors="coerce")
+    if series.notna().sum() == 0:
+        raise ValueError("No numeric values are available for this statistic.")
+    # Impute missing rows to a public midpoint so the denominator remains the
+    # fixed table size; publishing the non-missing count would leak information.
+    series = series.fillna((lower + upper) / 2.0)
+    clipped = series.clip(lower, upper)
+    sensitivity = (upper - lower) / len(clipped)
+    generator = rng or np.random.default_rng()
+    noisy = float(clipped.mean() + generator.laplace(0.0, sensitivity / epsilon))
+    return {"mean": noisy, "epsilon": float(epsilon),
+            "sensitivity": float(sensitivity), "bounds": [float(lower), float(upper)],
+            "mechanism": "Laplace mechanism on clipped mean"}
+
 
 class AdaptiveDifferentialPrivacy:
-    """
-    Add different noise levels based on feature importance
-    Critical features get less noise, non-critical get more
-    """
-    
-    def __init__(self):
-        # Define feature importance levels
-        self.feature_config = {
-            # Critical features - minimal noise (ε = 5.0)
-            'critical': {
-                'epsilon': 5.0,
-                'features': [
-                    'diagnosis',        # CAN'T change this!
-                    'condition',        # Main diagnosis
-                    'disease_code',     # Medical code
-                    'death_flag',       # Life or death
-                    'icu_admission'     # Critical care
-                ]
-            },
-            
-            # Important features - moderate noise (ε = 2.0)
-            'important': {
-                'epsilon': 2.0,
-                'features': [
-                    'age',               # Can adjust slightly
-                    'gender',            # Should preserve
-                    'medications',        # Important but can vary
-                    'allergies',          # Critical but can generalize
-                    'smoking_status'      # Risk factor
-                ]
-            },
-            
-            # Sensitive features - more noise (ε = 1.0)
-            'sensitive': {
-                'epsilon': 1.0,
-                'features': [
-                    'glucose',           # Can add noise
-                    'blood_pressure',     # Can add noise
-                    'bmi',               # Can round
-                    'cholesterol',        # Can add noise
-                    'heart_rate'          # Can add noise
-                ]
-            },
-            
-            # Non-critical - lots of noise (ε = 0.5)
-            'non_critical': {
-                'epsilon': 0.5,
-                'features': [
-                    'exercise_freq',      # Can generalize
-                    'diet_type',          # Can generalize
-                    'income_level',        # Very sensitive
-                    'zip_code',           # Very sensitive
-                    'occupation'           # Can generalize
-                ]
-            },
-            
-            # Maximum privacy - destroy details (ε = 0.1)
-            'maximum_privacy': {
-                'epsilon': 0.1,
-                'features': [
-                    'exact_address',       # Destroy
-                    'full_name',            # Remove entirely
-                    'ssn',                  # Remove entirely
-                    'email',                # Remove entirely
-                    'phone'                  # Remove entirely
-                ]
-            }
-        }
-        
+    """Compatibility wrapper; DP is only provided for aggregate means."""
+    def __init__(self, epsilon: float = 1.0, seed: int | None = None):
+        self.budget = PrivacyBudget(epsilon)
+        self.rng = np.random.default_rng(seed)
         self.noise_added_log = []
-    
-    def get_epsilon_for_feature(self, feature_name: str) -> float:
-        """Get privacy budget for a specific feature"""
-        feature_lower = feature_name.lower()
-        
-        for level, config in self.feature_config.items():
-            for feat in config['features']:
-                if feat in feature_lower or feature_lower in feat:
-                    return config['epsilon']
-        
-        # Default: moderate privacy
-        return 2.0
-    
-    def add_noise_to_value(self, value: float, epsilon: float, 
-                          sensitivity: float = 1.0) -> float:
-        """Add Laplace noise to a numeric value"""
-        if epsilon <= 0:
-            return value
-        
-        # Laplace mechanism
-        scale = sensitivity / epsilon
-        noise = np.random.laplace(0, scale)
-        return value + noise
-    
-    def add_noise_to_categorical(self, value: str, epsilon: float,
-                                 possible_values: List[str] = None) -> str:
-        """Add noise to categorical data (with safeguards)"""
-        if epsilon > 3.0:  # Critical features - minimal change
-            return value
-        
-        elif epsilon > 1.0:  # Important features - slight fuzzing
-            # Maybe return same or very similar category
-            if np.random.random() < 0.1:  # 10% chance to change
-                return f"{value}_generalized"
-            return value
-        
-        else:  # Sensitive/non-critical - more aggressive
-            if possible_values and len(possible_values) > 1:
-                # Randomly choose different category
-                others = [v for v in possible_values if v != value]
-                if others and np.random.random() < 0.3:  # 30% chance
-                    return np.random.choice(others)
-            return f"PRIVATE_{hash(value) % 1000}"
-    
-    def protect_diagnosis(self, diagnosis: str, epsilon: float) -> str:
-        """
-        Special handling for diagnosis - VERY careful!
-        Never change to completely wrong diagnosis
-        """
-        if epsilon > 4.0:  # Almost no change
-            return diagnosis
-        
-        # Group similar diagnoses
-        diagnosis_groups = {
-            'diabetes': ['Diabetes', 'Type 1 Diabetes', 'Type 2 Diabetes', 'Gestational Diabetes'],
-            'hypertension': ['Hypertension', 'High BP', 'Essential Hypertension'],
-            'heart_disease': ['CAD', 'Heart Disease', 'CHF', 'Myocardial Infarction'],
-            'respiratory': ['Asthma', 'COPD', 'Bronchitis'],
-            'mental_health': ['Depression', 'Anxiety', 'Bipolar'],
-            'cancer': ['Cancer', 'Tumor', 'Carcinoma']
-        }
-        
-        # Find which group this diagnosis belongs to
-        for group, members in diagnosis_groups.items():
-            if any(m.lower() in diagnosis.lower() for m in members):
-                # Only change WITHIN same group
-                if np.random.random() < 0.05:  # 5% chance
-                    return np.random.choice(members)
-                return diagnosis
-        
-        # If no group found, preserve original
-        return diagnosis
-    
-    def anonymize_dataframe(self, df: pd.DataFrame, 
-                           patient_id_col: str = None) -> pd.DataFrame:
-        """
-        Apply adaptive differential privacy to entire dataframe
-        """
-        print("\n🔐 Applying ADAPTIVE Differential Privacy")
-        print("="*60)
-        
-        df_private = df.copy()
-        self.noise_added_log = []
-        
-        for col in df.columns:
-            if patient_id_col and col == patient_id_col:
-                continue  # Keep IDs for linking
-            
-            print(f"\n📊 Processing column: {col}")
-            epsilon = self.get_epsilon_for_feature(col)
-            print(f"   Privacy budget (ε): {epsilon}")
-            
-            if epsilon < 0.5:
-                print(f"   🔒 MAXIMUM PRIVACY - Removing details")
-            
-            if pd.api.types.is_numeric_dtype(df[col]):
-                # Handle numeric columns
-                original_mean = df[col].mean()
-                std = df[col].std() if df[col].std() > 0 else 1.0
-                
-                # Add noise to each value
-                noisy_values = []
-                for val in df[col]:
-                    noisy_val = self.add_noise_to_value(val, epsilon, std * 0.1)
-                    noisy_values.append(noisy_val)
-                
-                df_private[col] = noisy_values
-                
-                self.noise_added_log.append({
-                    'column': col,
-                    'type': 'numeric',
-                    'epsilon': epsilon,
-                    'original_mean': original_mean,
-                    'noisy_mean': df_private[col].mean(),
-                    'protection': self._get_protection_level(epsilon)
-                })
-                
-            else:
-                # Handle categorical columns
-                if col.lower() in ['diagnosis', 'condition', 'disease']:
-                    # Special handling for diagnosis
-                    unique_values = df[col].unique().tolist()
-                    protected_values = []
-                    for val in df[col]:
-                        protected_val = self.protect_diagnosis(str(val), epsilon)
-                        protected_values.append(protected_val)
-                    df_private[col] = protected_values
-                    
-                else:
-                    # Regular categorical
-                    unique_values = df[col].unique().tolist()
-                    protected_values = []
-                    for val in df[col]:
-                        protected_val = self.add_noise_to_categorical(
-                            str(val), epsilon, unique_values
-                        )
-                        protected_values.append(protected_val)
-                    df_private[col] = protected_values
-                
-                # Calculate how many changed
-                changes = (df[col].astype(str) != df_private[col].astype(str)).sum()
-                self.noise_added_log.append({
-                    'column': col,
-                    'type': 'categorical',
-                    'epsilon': epsilon,
-                    'changes': changes,
-                    'change_percent': (changes / len(df)) * 100,
-                    'protection': self._get_protection_level(epsilon)
-                })
-        
-        return df_private
-    
-    def _get_protection_level(self, epsilon: float) -> str:
-        """Get human-readable protection level"""
-        if epsilon >= 5.0:
-            return "MINIMAL - Critical features preserved"
-        elif epsilon >= 2.0:
-            return "MODERATE - Some noise added"
-        elif epsilon >= 1.0:
-            return "STRONG - Significant noise"
-        else:
-            return "MAXIMUM - Details obscured"
-    
-    def get_privacy_report(self) -> str:
-        """Generate privacy report"""
-        report = []
-        report.append("\n" + "="*60)
-        report.append("🔐 ADAPTIVE DIFFERENTIAL PRIVACY REPORT")
-        report.append("="*60)
-        
-        for log in self.noise_added_log:
-            report.append(f"\n📁 Column: {log['column']}")
-            report.append(f"   Type: {log['type']}")
-            report.append(f"   Privacy Budget (ε): {log['epsilon']}")
-            report.append(f"   Protection: {log['protection']}")
-            
-            if log['type'] == 'numeric':
-                report.append(f"   Original Mean: {log['original_mean']:.2f}")
-                report.append(f"   Noisy Mean: {log['noisy_mean']:.2f}")
-                report.append(f"   Difference: {abs(log['original_mean'] - log['noisy_mean']):.2f}")
-            else:
-                report.append(f"   Values Changed: {log['changes']} ({log['change_percent']:.1f}%)")
-        
-        report.append("\n" + "="*60)
-        return '\n'.join(report)
 
-# Demo function
-def demo_adaptive_privacy():
-    """Demonstrate adaptive privacy on sample data"""
-    print("="*70)
-    print("🏥 ADAPTIVE DIFFERENTIAL PRIVACY DEMO")
-    print("="*70)
-    
-    # Create sample patient data
-    df = pd.DataFrame({
-        'patient_id': [f'P{i:03d}' for i in range(1, 11)],
-        'diagnosis': ['Diabetes', 'Hypertension', 'Diabetes', 'Healthy', 
-                      'Diabetes', 'Asthma', 'Hypertension', 'Depression', 
-                      'Diabetes', 'Healthy'],
-        'age': [45, 32, 58, 29, 67, 41, 53, 36, 62, 28],
-        'glucose': [178, 98, 190, 88, 195, 92, 105, 88, 175, 82],
-        'blood_pressure': [130, 145, 135, 118, 140, 115, 150, 112, 135, 110],
-        'smoking_status': ['non-smoker', 'smoker', 'former', 'non-smoker',
-                          'smoker', 'non-smoker', 'former', 'non-smoker',
-                          'smoker', 'non-smoker'],
-        'zip_code': ['12345', '12346', '12347', '12348', '12349',
-                    '12350', '12351', '12352', '12353', '12354'],
-        'income_bracket': ['50-75k', '75-100k', '25-50k', '100k+',
-                          '25-50k', '50-75k', '75-100k', '25-50k',
-                          '50-75k', '100k+']
-    })
-    
-    print("\n📊 ORIGINAL DATA (First 3 rows):")
-    print(df.head(3))
-    
-    # Apply adaptive privacy
-    print("\n🔧 Applying adaptive privacy...")
-    dp = AdaptiveDifferentialPrivacy()
-    df_private = dp.anonymize_dataframe(df, patient_id_col='patient_id')
-    
-    print("\n🔒 PRIVATE DATA (First 3 rows):")
-    print(df_private.head(3))
-    
-    # Show privacy report
-    print(dp.get_privacy_report())
-    
-    # Show critical feature preservation
-    print("\n" + "="*70)
-    print("🎯 CRITICAL FEATURE PRESERVATION")
-    print("="*70)
-    
-    print("\nDiagnosis (ε=5.0 - Almost no change):")
-    comparison = pd.DataFrame({
-        'Original': df['diagnosis'].values,
-        'Private': df_private['diagnosis'].values,
-        'Changed': df['diagnosis'].values != df_private['diagnosis'].values
-    })
-    print(comparison)
-    
-    print("\nAge (ε=2.0 - Small changes):")
-    age_comp = pd.DataFrame({
-        'Original': df['age'].values,
-        'Private': df_private['age'].values.round(1),
-        'Difference': (df_private['age'] - df['age']).values.round(1)
-    })
-    print(age_comp)
-    
-    print("\nZip Code (ε=0.5 - Large changes):")
-    zip_comp = pd.DataFrame({
-        'Original': df['zip_code'].values,
-        'Private': df_private['zip_code'].values
-    })
-    print(zip_comp)
+    def privatize_means(self, df: pd.DataFrame, bounds: dict[str, tuple[float, float]]) -> dict:
+        if not bounds:
+            raise ValueError("Provide public clipping bounds for at least one numeric column.")
+        allocation = self.budget.total / len(bounds)
+        result = {}
+        for col, (lower, upper) in bounds.items():
+            if col not in df or not pd.api.types.is_numeric_dtype(df[col]):
+                raise ValueError("Every selected column must exist and be numeric.")
+            self.budget.consume(allocation)
+            result[col] = private_mean(df[col], lower, upper, allocation, self.rng)
+        self.noise_added_log = [{"column": k, **v} for k, v in result.items()]
+        return result
 
-if __name__ == "__main__":
-    demo_adaptive_privacy()
+    def anonymize_dataframe(self, df: pd.DataFrame, patient_id_col=None):
+        raise NotImplementedError("Patient-level noise is not a formal DP guarantee. Use privatize_means() with public bounds.")
+
+    def get_privacy_report(self):
+        return f"Formal mechanism: bounded mean + Laplace noise. Epsilon spent: {self.budget.spent:g} / {self.budget.total:g}. Bounds must be public and fixed before seeing the dataset."

@@ -1,0 +1,5 @@
+pandas>=2.2,<4
+numpy>=1.26,<3
+streamlit>=1.40,<2
+# Optional CKKS encryption (Python 3.11+; install/test separately on Windows).
+tenseal>=0.3.16,<0.4

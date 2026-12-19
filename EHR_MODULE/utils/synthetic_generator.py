@@ -1,142 +1,137 @@
-﻿import pandas as pd
-import numpy as np
-from faker import Faker
-import random
-import torch
-import os
-import sys
+"""Distribution-based synthetic record generator (experimental; not DP)."""
+from __future__ import annotations
 
-# Add APPFL to path
-sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..', 'APPFL', 'src'))
+import re
+import numpy as np
+import pandas as pd
+
+DIRECT_IDENTIFIER = re.compile(r"name|email|phone|ssn|social.?security|mrn|medical.?record|address|street|date.?of.?birth|^dob$", re.I)
+ID_COLUMN = re.compile(r"^(patient.?id|record.?id|id)$", re.I)
+
 
 class APPFLSyntheticGenerator:
+    """Fit simple marginals, then sample new records using a reproducible RNG.
+
+    This is a distributional resampler, not a privacy-preserving synthetic-data
+    guarantee. Do not use it as a substitute for formal validation or DP.
     """
-    Generate synthetic EHR data using patterns from real data
-    Uses APPFL framework concepts for privacy preservation
-    """
-    
-    def __init__(self, epsilon: float = 1.0):
-        """
-        epsilon: privacy budget (smaller = more private)
-        """
-        self.fake = Faker()
-        self.epsilon = epsilon
-        self.stats = {}  # Will store statistics from real data
-        
+    def __init__(self, epsilon: float = 1.0, random_seed: int | None = None):
+        if not np.isfinite(epsilon) or epsilon <= 0:
+            raise ValueError("epsilon must be a finite positive number.")
+        self.epsilon = float(epsilon)
+        self.rng = np.random.default_rng(random_seed)
+        self.random_seed = random_seed
+        self.stats: dict[str, dict] = {}
+        self.columns: list[str] = []
+
     def learn_from_real_data(self, real_df: pd.DataFrame):
-        """
-        Learn statistical patterns from real EHR data
-        This is where APPFL would be used in production
-        """
-        print("📊 Learning patterns from real patient data...")
-        
-        # Extract statistics from each column
+        if real_df.empty:
+            raise ValueError("Cannot learn from an empty dataset.")
+        self.stats = {}
+        self.columns = list(real_df.columns)
         for col in real_df.columns:
-            if real_df[col].dtype in ['int64', 'float64']:
-                # Numeric column
-                self.stats[col] = {
-                    'type': 'numeric',
-                    'mean': real_df[col].mean(),
-                    'std': real_df[col].std(),
-                    'min': real_df[col].min(),
-                    'max': real_df[col].max(),
-                    'distribution': 'normal'
-                }
+            if DIRECT_IDENTIFIER.search(str(col)):
+                continue
+            series = real_df[col]
+            numeric = pd.to_numeric(series, errors="coerce")
+            if numeric.notna().sum() and numeric.notna().sum() >= series.notna().sum() * 0.9:
+                values = numeric.dropna().to_numpy(dtype=float)
+                self.stats[col] = {"type": "numeric", "mean": float(values.mean()),
+                                   "std": float(values.std(ddof=0)), "min": float(values.min()),
+                                   "max": float(values.max()), "missing_rate": float(series.isna().mean()),
+                                   "integer": bool(np.all(np.isclose(values, np.round(values))))}
             else:
-                # Categorical column
-                value_counts = real_df[col].value_counts(normalize=True)
-                self.stats[col] = {
-                    'type': 'categorical',
-                    'categories': list(value_counts.index),
-                    'probabilities': list(value_counts.values)
-                }
-        
-        # Add differential privacy noise to statistics
-        self._add_privacy_noise()
-        
-        print(f"✅ Learned patterns from {len(real_df)} real patients")
-        return self.stats
-    
-    def _add_privacy_noise(self):
-        """
-        Add differential privacy noise to statistics
-        This prevents leaking information about individual patients
-        """
-        noise_scale = 1.0 / self.epsilon
-        
-        for col, stat in self.stats.items():
-            if stat['type'] == 'numeric':
-                # Add noise to mean and std
-                stat['mean'] += np.random.normal(0, noise_scale * stat['std'])
-                stat['std'] *= (1 + np.random.normal(0, noise_scale * 0.1))
-    
-    def generate_synthetic_data(self, num_patients: int = 1000) -> pd.DataFrame:
-        """
-        Generate synthetic patients based on learned statistics
-        """
+                values = series.dropna().astype(str)
+                # Do not memorize near-unique text (free text, names, notes, etc.).
+                if values.nunique() > max(20, int(len(values) * 0.5)):
+                    continue
+                counts = values.value_counts(normalize=True)
+                self.stats[col] = {"type": "categorical", "categories": counts.index.tolist(),
+                                   "probabilities": counts.to_numpy(dtype=float),
+                                   "missing_rate": float(series.isna().mean())}
         if not self.stats:
-            raise ValueError("No statistics learned. Call learn_from_real_data first!")
-        
-        print(f"🩺 Generating {num_patients} synthetic patients...")
-        
-        synthetic_data = {}
-        
-        for col, stat in self.stats.items():
-            if stat['type'] == 'numeric':
-                # Generate numeric data with same distribution
-                data = np.random.normal(stat['mean'], stat['std'], num_patients)
-                # Clip to realistic ranges
-                data = np.clip(data, stat['min'], stat['max'])
-                synthetic_data[col] = data
+            raise ValueError("No non-identifier columns are suitable for synthesis.")
+        return self.stats
+
+    def generate_synthetic_data(self, num_patients: int = 1000) -> pd.DataFrame:
+        if not self.stats:
+            raise ValueError("Call learn_from_real_data before generation.")
+        if not isinstance(num_patients, int) or not 1 <= num_patients <= 100_000:
+            raise ValueError("Record count must be between 1 and 100000.")
+        data = {}
+        for col, spec in self.stats.items():
+            if spec["type"] == "numeric":
+                if spec["min"] == spec["max"]:
+                    values = np.full(num_patients, spec["min"], dtype=float)
+                else:
+                    values = self.rng.normal(spec["mean"], spec["std"], num_patients) if spec["std"] else np.full(num_patients, spec["mean"])
+                    values = np.clip(values, spec["min"], spec["max"])
+                if spec["integer"]:
+                    values = np.rint(values).astype("int64")
+                mask = self.rng.random(num_patients) < spec["missing_rate"]
+                data[col] = pd.Series(values, dtype="Float64" if mask.any() else None).mask(mask, pd.NA).to_numpy()
             else:
-                # Generate categorical data
-                data = np.random.choice(
-                    stat['categories'], 
-                    num_patients, 
-                    p=stat['probabilities']
-                )
-                synthetic_data[col] = data
-        
-        df = pd.DataFrame(synthetic_data)
-        
-        # Add some random noise to ensure privacy
-        df = self._add_obfuscation_noise(df)
-        
-        print(f"✅ Generated {num_patients} synthetic patients")
-        return df
-    
-    def _add_obfuscation_noise(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Add small random noise to further protect privacy
-        """
-        df_noisy = df.copy()
-        
-        for col in df.select_dtypes(include=[np.number]).columns:
-            # Add 1% random noise
-            noise = np.random.normal(1, 0.01, len(df))
-            df_noisy[col] = df[col] * noise
-        
-        return df_noisy
-    
+                if not spec["categories"]:
+                    data[col] = [pd.NA] * num_patients
+                    continue
+                values = self.rng.choice(spec["categories"], num_patients, p=spec["probabilities"])
+                mask = self.rng.random(num_patients) < spec["missing_rate"]
+                values = values.astype(object)
+                values[mask] = pd.NA
+                data[col] = values
+        data["patient_id"] = [f"SYN-{i:06d}" for i in range(1, num_patients + 1)]
+        result = pd.DataFrame(data)
+        # Hard-stop direct identifier-like output columns.
+        forbidden = [c for c in result.columns if DIRECT_IDENTIFIER.search(str(c)) and not ID_COLUMN.match(str(c))]
+        if forbidden:
+            result = result.drop(columns=forbidden)
+        return result
+
     def save_synthetic_data(self, df: pd.DataFrame, filename: str):
-        """
-        Save synthetic data with metadata
-        """
-        # Save main data
         df.to_csv(filename, index=False)
-        print(f"💾 Saved synthetic data to {filename}")
-        
-        # Save metadata
-        metadata = {
-            "num_patients": len(df),
-            "columns": list(df.columns),
-            "epsilon": self.epsilon,
-            "synthetic": True,
-            "generated_with": "APPFLSyntheticGenerator"
-        }
-        
-        import json
-        meta_file = filename.replace('.csv', '_metadata.json')
-        with open(meta_file, 'w') as f:
-            json.dump(metadata, f, indent=2)
-        print(f"📊 Saved metadata to {meta_file}")
+        return filename
+
+
+def compare_distributions(original: pd.DataFrame, synthetic: pd.DataFrame) -> pd.DataFrame:
+    """Return value-free marginal comparisons for shared, non-identifier fields."""
+    rows = []
+    for col in original.columns.intersection(synthetic.columns):
+        if DIRECT_IDENTIFIER.search(str(col)) or ID_COLUMN.match(str(col)):
+            continue
+        left, right = original[col], synthetic[col]
+        left_num, right_num = pd.to_numeric(left, errors="coerce"), pd.to_numeric(right, errors="coerce")
+        if left_num.notna().any() and right_num.notna().any():
+            rows.append({"column": col, "kind": "numeric", "original_mean": left_num.mean(),
+                         "synthetic_mean": right_num.mean(), "original_std": left_num.std(),
+                         "synthetic_std": right_num.std()})
+        else:
+            left_mode = left.dropna().astype(str).mode()
+            right_mode = right.dropna().astype(str).mode()
+            rows.append({"column": col, "kind": "categorical",
+                         "original_top_category": left_mode.iloc[0] if len(left_mode) else None,
+                         "synthetic_top_category": right_mode.iloc[0] if len(right_mode) else None,
+                         "original_missing_rate": left.isna().mean(),
+                         "synthetic_missing_rate": right.isna().mean()})
+    return pd.DataFrame(rows)
+
+
+def categorical_distribution_comparison(original: pd.DataFrame, synthetic: pd.DataFrame,
+                                         max_categories: int = 10) -> pd.DataFrame:
+    """Return top-category percentage comparisons without including IDs."""
+    rows = []
+    for col in original.columns.intersection(synthetic.columns):
+        if DIRECT_IDENTIFIER.search(str(col)) or ID_COLUMN.match(str(col)):
+            continue
+        left, right = original[col], synthetic[col]
+        if (pd.to_numeric(left, errors="coerce").notna().sum() > 0 and
+                pd.to_numeric(right, errors="coerce").notna().sum() > 0):
+            continue
+        left_counts = left.dropna().astype(str).value_counts(normalize=True)
+        right_counts = right.dropna().astype(str).value_counts(normalize=True)
+        categories = list(dict.fromkeys(list(left_counts.head(max_categories).index) +
+                                        list(right_counts.head(max_categories).index)))
+        for category in categories:
+            rows.append({"column": str(col), "category": category,
+                         "original_percent": float(left_counts.get(category, 0.0) * 100),
+                         "synthetic_percent": float(right_counts.get(category, 0.0) * 100)})
+    return pd.DataFrame(rows)

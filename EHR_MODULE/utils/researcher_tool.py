@@ -1,163 +1,119 @@
-# researcher_tool.py - FIXED VERSION (No emoji issues)
-import tenseal as ts
-import json
-import base64
-import glob
-import os
-import numpy as np
+"""Authorized researcher operations for CKKS encrypted aggregates and records."""
+from __future__ import annotations
+
 import argparse
+from pathlib import Path
+import json
+import hashlib
+import hmac
+import pandas as pd
+
+from homomorphic_encryption import HomomorphicEncryptor
+
+
+def verify_researcher_password(candidate: str, configured: str | None) -> bool:
+    """Compare a locally configured researcher password without plain equality."""
+    if not candidate or not configured:
+        return False
+    return hmac.compare_digest(hashlib.sha256(candidate.encode()).digest(),
+                               hashlib.sha256(configured.encode()).digest())
+
+
+def analyze_dataset(frame: pd.DataFrame) -> dict:
+    """Summarize a dataset while excluding direct identifier-like columns."""
+    from synthetic_generator import DIRECT_IDENTIFIER, ID_COLUMN
+    safe = frame[[c for c in frame.columns if not DIRECT_IDENTIFIER.search(str(c))
+                  and not ID_COLUMN.match(str(c))]]
+    numeric = safe.select_dtypes(include="number")
+    categorical = safe.select_dtypes(exclude="number")
+    return {"records": len(frame), "columns": len(frame.columns),
+            "numeric": numeric.describe().T.to_dict(orient="index"),
+            "categorical": {str(c): categorical[c].value_counts(dropna=False).head(10).to_dict()
+                            for c in categorical.columns}}
+
 
 class UltimateResearcher:
-    def __init__(self, context_file):
-        print("\n" + "="*80)
-        print("RESEARCHER TOOL")
-        print("="*80)
-        
-        # Load context
-        with open(context_file, 'rb') as f:
-            self.context = ts.context_from(f.read())
-        print(f"Loaded context from {context_file}")
-        
-        # Check for secret key
-        self.has_secret = self.context.has_secret_key()
-        if self.has_secret:
-            print("Secret key available - can decrypt and compute stats")
-            self.secret_key = self.context.secret_key()
+    def __init__(self, context_file: str | Path, secret_context_file: str | Path | None = None,
+                 *, key_id: str | None = None):
+        self.context_path = Path(context_file)
+        self.context = HomomorphicEncryptor.load_context(self.context_path)
+        if self.context.has_secret_key():
+            raise PermissionError("Researcher operations must use a public-only context.")
+        if secret_context_file and key_id:
+            raise ValueError("Choose either a protected key-store identifier or a legacy secret path.")
+        if key_id:
+            from ckks_key_store import CKKSKeyStore
+            self.secret_context = CKKSKeyStore().load_secret_context(key_id)
         else:
-            print("Public context only - can only list files")
-            self.secret_key = None
-    
+            self.secret_context = (HomomorphicEncryptor.load_context(secret_context_file)
+                                   if secret_context_file else self.context)
+        self.has_secret = bool(self.secret_context.has_secret_key())
+        self.files: list[str] = []
+        self.columns: list[str] = []
+
     def load_patients(self, encrypted_dir="he_encrypted_data"):
-        """Load encrypted patient files"""
-        if not os.path.exists(encrypted_dir):
-            print(f"\nDirectory not found: {encrypted_dir}")
-            return False
-            
-        self.files = glob.glob(f"{encrypted_dir}/*.he")
-        print(f"\nFound {len(self.files)} encrypted files")
-        
+        folder = Path(encrypted_dir)
+        self.files = sorted(str(p) for p in folder.glob("*.json")) if folder.is_dir() else []
         if self.files:
-            try:
-                with open(self.files[0], 'r') as f:
-                    sample = json.load(f)
-                    self.columns = sample.get('encrypted_columns', [])
-                    print(f"Encrypted columns: {', '.join(self.columns)}")
-            except:
-                print("Could not read sample file")
-                self.columns = []
-        
-        return len(self.files) > 0
-    
+            self.columns = HomomorphicEncryptor.load_record(self.files[0]).get("encrypted_columns", [])
+        return bool(self.files)
+
     def list_patients(self):
-        """List all encrypted patients"""
-        print("\nEncrypted Patients:")
-        for i, file in enumerate(self.files[:20]):
-            try:
-                with open(file, 'r') as f:
-                    data = json.load(f)
-                    pid = data.get('patient_id', os.path.basename(file))
-                    print(f"  {i+1}. {pid}")
-            except:
-                print(f"  {i+1}. {os.path.basename(file)}")
-        
-        if len(self.files) > 20:
-            print(f"  ... and {len(self.files)-20} more")
-    
-    def compute_stats(self):
-        """Compute statistics on encrypted data"""
-        if not self.has_secret:
-            print("Cannot compute statistics without secret key!")
-            return
-        
-        print("\n" + "="*80)
-        print("COMPUTING STATISTICS")
-        print("="*80)
-        
-        # Decrypt all data
-        all_data = []
-        successful = 0
-        
-        for file in self.files:
-            try:
-                with open(file, 'r') as f:
-                    data = json.load(f)
-                
-                enc_bytes = base64.b64decode(data['encrypted_vector'])
-                vec = ts.ckks_vector_from(self.context, enc_bytes)
-                decrypted = vec.decrypt()
-                all_data.append(decrypted)
-                successful += 1
-            except Exception as e:
-                pass
-        
-        if successful == 0:
-            print("Could not decrypt any files!")
-            return
-            
-        data_array = np.array(all_data)
-        
-        print(f"\nStatistics for {len(data_array)} patients:")
-        print("-" * 60)
-        
-        for i, col in enumerate(self.columns):
-            if i < data_array.shape[1]:
-                col_data = data_array[:, i]
-                print(f"\n{col.upper()}:")
-                print(f"  Mean: {np.mean(col_data):.2f}")
-                print(f"  Std Dev: {np.std(col_data):.2f}")
-                print(f"  Min: {np.min(col_data):.2f}")
-                print(f"  Max: {np.max(col_data):.2f}")
-                print(f"  Median: {np.median(col_data):.2f}")
-    
+        return [{"record": Path(p).stem, "encrypted_columns": HomomorphicEncryptor.load_record(p).get("encrypted_columns", [])}
+                for p in self.files]
+
     def decrypt_one(self, patient_file):
-        """Decrypt a single patient"""
         if not self.has_secret:
-            print("Cannot decrypt without secret key!")
-            return
-        
-        try:
-            with open(patient_file, 'r') as f:
-                data = json.load(f)
-            
-            enc_bytes = base64.b64decode(data['encrypted_vector'])
-            vec = ts.ckks_vector_from(self.context, enc_bytes)
-            decrypted = vec.decrypt()
-            
-            print(f"\nPatient: {data.get('patient_id', os.path.basename(patient_file))}")
-            for col, val in zip(data['encrypted_columns'], decrypted):
-                print(f"  {col}: {val:.2f}")
-        except Exception as e:
-            print(f"Decryption failed: {e}")
+            raise PermissionError("The loaded context does not contain an authorized secret key.")
+        return HomomorphicEncryptor.decrypt_record(patient_file, self.secret_context)
+
+    def homomorphic_mean(self):
+        if not self.files:
+            raise ValueError("No encrypted records are loaded.")
+        ciphertext = HomomorphicEncryptor.compute_encrypted_mean(self.files, self.context)
+        return {"ciphertext": ciphertext, "columns": self.columns,
+                "records": len(self.files), "computation": "CKKS ciphertext addition and scalar multiplication"}
+
+    def decrypt_homomorphic_mean(self, result):
+        if not self.has_secret:
+            raise PermissionError("A secret key is required to decrypt the aggregate.")
+        vals = HomomorphicEncryptor.decrypt_vector(result["ciphertext"], self.secret_context)
+        return dict(zip(result["columns"], vals))
+
+    def compute_stats(self):
+        """Explicitly decrypted analysis; distinct from homomorphic computation."""
+        if not self.has_secret:
+            raise PermissionError("A secret context is required for decrypted analysis.")
+        rows = [self.decrypt_one(p) for p in self.files]
+        return pd.DataFrame(rows).describe().to_dict()
+
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--context", required=True, help="Context file")
-    parser.add_argument("--list", action='store_true', help="List patients")
-    parser.add_argument("--stats", action='store_true', help="Compute statistics")
-    parser.add_argument("--decrypt", help="Decrypt a specific patient")
-    parser.add_argument("--dir", default="he_encrypted_data", help="Directory with encrypted files")
-    
+    parser.add_argument("--context", required=True)
+    parser.add_argument("--dir", default="encrypted")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--stats", action="store_true")
+    parser.add_argument("--homomorphic-mean", action="store_true")
+    parser.add_argument("--decrypt", help="Protected record file; plaintext is printed only for explicit requests")
     args = parser.parse_args()
-    
     researcher = UltimateResearcher(args.context)
-    
     if not researcher.load_patients(args.dir):
-        print(f"No patients found in {args.dir}")
-        return
-    
+        parser.error("No encrypted records were found.")
     if args.list:
-        researcher.list_patients()
+        print(json.dumps(researcher.list_patients(), indent=2))
+    elif args.homomorphic_mean:
+        result = researcher.homomorphic_mean()
+        print(json.dumps({"columns": result["columns"], "records": result["records"], "computation": result["computation"]}, indent=2))
+        if researcher.has_secret:
+            print(json.dumps(researcher.decrypt_homomorphic_mean(result), indent=2))
     elif args.stats:
-        researcher.compute_stats()
+        print(json.dumps({"mode": "decrypted plaintext analysis", "stats": researcher.compute_stats()}, indent=2))
     elif args.decrypt:
-        researcher.decrypt_one(args.decrypt)
+        print(json.dumps(researcher.decrypt_one(args.decrypt), indent=2))
     else:
-        print("\nCommands:")
-        print("  --list            : List patients")
-        print("  --stats           : Compute statistics")
-        print("  --decrypt <file>  : Decrypt one patient")
-        print("\nExamples:")
-        print(f"  python researcher_tool.py --context {args.context} --stats --dir {args.dir}")
+        parser.error("Choose --list, --stats, --homomorphic-mean, or --decrypt.")
+
 
 if __name__ == "__main__":
     main()
